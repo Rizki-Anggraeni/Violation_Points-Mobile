@@ -1,8 +1,25 @@
+import 'dart:async';
+import 'dart:developer';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:mobile_ortu/services/api_service.dart';
 import 'package:provider/provider.dart';
 
-import 'dart:developer';
+class _RuleItem {
+  final String name;
+  final String searchableName;
+  final String points;
+  final String category;
+
+  const _RuleItem({
+    required this.name,
+    required this.searchableName,
+    required this.points,
+    required this.category,
+  });
+}
+
 class ViolationRulesPage extends StatefulWidget {
   const ViolationRulesPage({super.key});
 
@@ -11,65 +28,110 @@ class ViolationRulesPage extends StatefulWidget {
 }
 
 class _ViolationRulesPageState extends State<ViolationRulesPage> {
+  static const int _itemsPerPage = 10;
+
   bool _isLoading = true;
   String? _errorMessage;
-  List<dynamic> _rules = [];
-  List<dynamic> _filteredRules = [];
+  List<_RuleItem> _rules = const [];
+  List<_RuleItem> _filteredRules = const [];
 
   int _currentPage = 1;
-  final int _itemsPerPage = 10;
-
+  String _lastQuery = '';
+  Timer? _searchDebounce;
   final TextEditingController _searchController = TextEditingController();
 
   @override
   void initState() {
     super.initState();
-    _fetchRules();
-    _searchController.addListener(_filterRules);
+    _searchController.addListener(_onSearchChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _fetchRules();
+    });
   }
 
   @override
   void dispose() {
-    _searchController.removeListener(_filterRules);
+    _searchDebounce?.cancel();
+    _searchController.removeListener(_onSearchChanged);
     _searchController.dispose();
     super.dispose();
   }
 
-  void _filterRules() {
-    final query = _searchController.text.toLowerCase();
-    setState(() {
-      _filteredRules = _rules.where((rule) {
-        final ruleName = (rule['violation_name'] as String?)?.toLowerCase() ?? '';
-        return ruleName.contains(query);
-      }).toList();
-      _currentPage = 1; // Reset ke halaman pertama setiap kali ada pencarian baru
-    });
+  void _onSearchChanged() {
+    _searchDebounce?.cancel();
+    _searchDebounce = Timer(const Duration(milliseconds: 200), _applyFilter);
   }
 
-  Future<void> _fetchRules() async {
+  void _applyFilter() {
+    final query = _searchController.text.trim().toLowerCase();
+    if (query == _lastQuery && _filteredRules.isNotEmpty) return;
+    _lastQuery = query;
+
+    final filtered = query.isEmpty
+        ? _rules
+        : _rules
+            .where((rule) => rule.searchableName.contains(query))
+            .toList(growable: false);
+
+    if (mounted) {
+      setState(() {
+        _filteredRules = filtered;
+        _currentPage = 1;
+      });
+    }
+  }
+
+  Future<void> _fetchRules({bool forceRefresh = false}) async {
+    if (!forceRefresh && mounted) {
+      setState(() {
+        _isLoading = true;
+        _errorMessage = null;
+      });
+    }
+
     try {
-      final apiService = Provider.of<ApiService>(context, listen: false);
-      // Panggil fungsi yang benar untuk mengambil data aturan pelanggaran.
-      final response = await apiService.getViolationRules();
+      final apiService = context.read<ApiService>();
+      final rulesData =
+          await apiService.getViolationRules(forceRefresh: forceRefresh);
 
-      // Pastikan respons adalah List, jika tidak, coba ambil dari key 'data'
-      final List<dynamic> rulesData = (response is Map && response.containsKey('data')) ? response['data'] : response;
+      final parsed = rulesData.whereType<Map>().map((rule) {
+        final name =
+            rule['violation_name']?.toString() ?? 'Aturan Tidak Diketahui';
+        return _RuleItem(
+          name: name,
+          searchableName: name.toLowerCase(),
+          points: rule['points']?.toString() ?? '0',
+          category: rule['category']?.toString() ?? 'Umum',
+        );
+      }).toList(growable: false);
 
-      if (mounted) {
-        setState(() {
-          _rules = rulesData;
-          _filteredRules = rulesData;
-          _isLoading = false;
-        });
-      }
+      if (!mounted) return;
+
+      final query = _searchController.text.trim().toLowerCase();
+      _lastQuery = query;
+      final filtered = query.isEmpty
+          ? parsed
+          : parsed
+              .where((rule) => rule.searchableName.contains(query))
+              .toList(growable: false);
+
+      setState(() {
+        _rules = parsed;
+        _filteredRules = filtered;
+        _currentPage = 1;
+        _errorMessage = null;
+        _isLoading = false;
+      });
     } catch (e) {
-      log('Failed to fetch rules: $e');
+      if (kDebugMode) {
+        log('Failed to fetch rules: $e');
+      }
       if (mounted) {
         setState(() {
           _errorMessage = 'Gagal memuat data aturan. Silakan coba lagi.';
           _isLoading = false;
-          _rules = []; // Kosongkan list jika terjadi error
-          _filteredRules = [];
+          _rules = const [];
+          _filteredRules = const [];
         });
       }
     }
@@ -77,14 +139,15 @@ class _ViolationRulesPageState extends State<ViolationRulesPage> {
 
   @override
   Widget build(BuildContext context) {
-    // Logika untuk paginasi
     final int totalItems = _filteredRules.length;
     final int totalPages = (totalItems / _itemsPerPage).ceil();
     final int startIndex = (_currentPage - 1) * _itemsPerPage;
-    final int endIndex = (startIndex + _itemsPerPage > totalItems) ? totalItems : startIndex + _itemsPerPage;
-    final List<dynamic> paginatedRules = (startIndex < totalItems) 
-        ? _filteredRules.sublist(startIndex, endIndex) 
-        : [];
+    final int endIndex = (startIndex + _itemsPerPage > totalItems)
+        ? totalItems
+        : startIndex + _itemsPerPage;
+    final List<_RuleItem> paginatedRules = (startIndex < totalItems)
+        ? _filteredRules.sublist(startIndex, endIndex)
+        : const [];
 
     return Scaffold(
       backgroundColor: Colors.grey[100],
@@ -97,7 +160,23 @@ class _ViolationRulesPageState extends State<ViolationRulesPage> {
       body: _isLoading
           ? const Center(child: CircularProgressIndicator())
           : _errorMessage != null
-              ? Center(child: Text(_errorMessage!, textAlign: TextAlign.center))
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24.0),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(_errorMessage!, textAlign: TextAlign.center),
+                        const SizedBox(height: 16),
+                        ElevatedButton.icon(
+                          onPressed: () => _fetchRules(forceRefresh: true),
+                          icon: const Icon(Icons.refresh),
+                          label: const Text('Coba Lagi'),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
               : Column(
                   children: [
                     Padding(
@@ -115,45 +194,28 @@ class _ViolationRulesPageState extends State<ViolationRulesPage> {
                       ),
                     ),
                     Expanded(
-                      child: paginatedRules.isEmpty
-                          ? const Center(child: Text('Aturan tidak ditemukan.'))
-                          : ListView.builder(
-                              padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-                              itemCount: paginatedRules.length,
-                              itemBuilder: (context, index) {
-                                final rule = paginatedRules[index] as Map<String, dynamic>;
-                                // Gunakan key dari backend: 'violation_name', 'points', 'category'
-                                final ruleName = rule['violation_name'] ?? 'Aturan Tidak Diketahui';
-                                final points = rule['points']?.toString() ?? '0';
-                                final category = rule['category'] ?? 'Umum';
-
-                                return Card(
-                                  elevation: 0,
-                                  color: Colors.white,
-                                  margin: const EdgeInsets.only(bottom: 10),
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(12),
-                                    side: BorderSide(color: Colors.grey[200]!),
+                      child: RefreshIndicator(
+                        onRefresh: () => _fetchRules(forceRefresh: true),
+                        child: paginatedRules.isEmpty
+                            ? ListView(
+                                physics: const AlwaysScrollableScrollPhysics(),
+                                children: const [
+                                  SizedBox(height: 120),
+                                  Center(
+                                    child: Text('Aturan tidak ditemukan.'),
                                   ),
-                                  child: ListTile(
-                                    leading: CircleAvatar(
-                                      backgroundColor: Colors.red.withAlpha(26), // 255 * 0.1
-                                      child: Text(
-                                        '+$points',
-                                        style: const TextStyle(color: Colors.red, fontWeight: FontWeight.bold, fontSize: 14),
-                                      ),
-                                    ),
-                                    title: Text(
-                                      ruleName,
-                                      style: const TextStyle(fontWeight: FontWeight.bold),
-                                    ),
-                                    subtitle: Text('Kategori: $category', style: TextStyle(color: Colors.grey[600])),
-                                  ),
-                                );
-                              },
-                            ),
+                                ],
+                              )
+                            : ListView.builder(
+                                padding:
+                                    const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                                itemCount: paginatedRules.length,
+                                itemBuilder: (context, index) => _RuleCard(
+                                  rule: paginatedRules[index],
+                                ),
+                              ),
+                      ),
                     ),
-                    // Kontrol Paginasi
                     if (totalPages > 1)
                       Padding(
                         padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
@@ -161,12 +223,20 @@ class _ViolationRulesPageState extends State<ViolationRulesPage> {
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
                             TextButton(
-                              onPressed: _currentPage > 1 ? () => setState(() => _currentPage--) : null,
+                              onPressed: _currentPage > 1
+                                  ? () => setState(() => _currentPage--)
+                                  : null,
                               child: const Text('‹ Sebelumnya'),
                             ),
-                            Text('Hal $_currentPage dari $totalPages', style: const TextStyle(fontWeight: FontWeight.w500)),
+                            Text(
+                              'Hal $_currentPage dari $totalPages',
+                              style:
+                                  const TextStyle(fontWeight: FontWeight.w500),
+                            ),
                             TextButton(
-                              onPressed: _currentPage < totalPages ? () => setState(() => _currentPage++) : null,
+                              onPressed: _currentPage < totalPages
+                                  ? () => setState(() => _currentPage++)
+                                  : null,
                               child: const Text('Berikutnya ›'),
                             ),
                           ],
@@ -174,6 +244,46 @@ class _ViolationRulesPageState extends State<ViolationRulesPage> {
                       ),
                   ],
                 ),
+    );
+  }
+}
+
+class _RuleCard extends StatelessWidget {
+  final _RuleItem rule;
+
+  const _RuleCard({required this.rule});
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      elevation: 0,
+      color: Colors.white,
+      margin: const EdgeInsets.only(bottom: 10),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: Colors.grey[200]!),
+      ),
+      child: ListTile(
+        leading: CircleAvatar(
+          backgroundColor: Colors.red.withAlpha(26),
+          child: Text(
+            '+${rule.points}',
+            style: const TextStyle(
+              color: Colors.red,
+              fontWeight: FontWeight.bold,
+              fontSize: 14,
+            ),
+          ),
+        ),
+        title: Text(
+          rule.name,
+          style: const TextStyle(fontWeight: FontWeight.bold),
+        ),
+        subtitle: Text(
+          'Kategori: ${rule.category}',
+          style: TextStyle(color: Colors.grey[600]),
+        ),
+      ),
     );
   }
 }

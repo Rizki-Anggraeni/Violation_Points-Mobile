@@ -1,14 +1,16 @@
-import 'package:flutter/material.dart';
-import 'package:intl/date_symbol_data_local.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'dart:async';
+import 'dart:developer';
+
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
-import 'package:mobile_ortu/services/api_service.dart';
-
-// Import halaman, meskipun filenya belum ada, sesuai permintaan.
-import 'package:mobile_ortu/pages/parent_dashboard_page.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:intl/date_symbol_data_local.dart';
 import 'package:mobile_ortu/pages/login_page.dart';
+import 'package:mobile_ortu/pages/parent_dashboard_page.dart';
+import 'package:mobile_ortu/services/api_service.dart';
 import 'package:provider/provider.dart';
 
 /// Definisikan channel notifikasi untuk Android.
@@ -16,82 +18,104 @@ import 'package:provider/provider.dart';
 const AndroidNotificationChannel channel = AndroidNotificationChannel(
   'high_importance_channel', // id
   'High Importance Notifications', // title
-  description: 'This channel is used for important notifications.', // description
-  importance: Importance.high,
+  description: 'This channel is used for important notifications.',
+  importance: Importance.max,
+  playSound: true,
+  enableVibration: true,
 );
 
 /// Inisialisasi plugin untuk notifikasi lokal.
 final FlutterLocalNotificationsPlugin flutterLocalNotificationsPlugin =
     FlutterLocalNotificationsPlugin();
 
-/// Handler untuk pesan FCM saat aplikasi berjalan di background.
-/// Wajib berada di top-level (di luar class).
-@pragma('vm:entry-point')
-Future<void> _firebaseBackgroundHandler(RemoteMessage message) async {
-  // Pastikan Firebase sudah diinisialisasi
-  await Firebase.initializeApp();
-  // Di sini Anda juga bisa menambahkan logika untuk menampilkan notifikasi lokal jika diperlukan.
-  print('Ada pesan masuk di background: ${message.messageId}');
-}
-
-/// Kelas Notifier untuk mengelola status autentikasi.
+/// Kelas Notifier untuk mengelola status autentikasi dan sinyal refresh push notification.
 class AuthNotifier with ChangeNotifier {
   String? _token;
-  final _storage = const FlutterSecureStorage();
+  bool _isLoggingOut = false;
+  final FlutterSecureStorage _storage = const FlutterSecureStorage();
+  final StreamController<void> _pushRefreshController =
+      StreamController<void>.broadcast();
 
   String? get token => _token;
 
+  /// Stream broadcast untuk memberi tahu halaman aktif agar menyegarkan data saat ada FCM masuk.
+  Stream<void> get onPushRefresh => _pushRefreshController.stream;
+
   /// Memeriksa apakah ada token yang tersimpan di storage saat aplikasi dimulai.
   Future<void> checkAutoLogin() async {
-    _token = await _storage.read(key: 'jwt_token');
+    final storedToken = await _storage.read(key: 'jwt_token');
+    if (_token != storedToken) {
+      _token = storedToken;
+      notifyListeners();
+    }
+  }
+
+  /// Menyimpan token hasil login ke secure storage dan memori sekaligus
+  /// tanpa perlu melakukan pembacaan ulang dari Android Keystore.
+  Future<void> setToken(String token) async {
+    await _storage.write(key: 'jwt_token', value: token);
+    _token = token;
     notifyListeners();
+  }
+
+  /// Memicu pembaruan data saat notifikasi baru masuk di foreground/dibuka dari background.
+  void notifyPushReceived() {
+    if (!_pushRefreshController.isClosed) {
+      _pushRefreshController.add(null);
+    }
   }
 
   /// Menghapus token dari storage dan state, lalu memberitahu listener.
   Future<void> logout() async {
-    await _storage.delete(key: 'jwt_token');
-    _token = null;
-    notifyListeners();
+    if (_isLoggingOut || _token == null) return;
+    _isLoggingOut = true;
+    try {
+      await _storage.delete(key: 'jwt_token');
+      _token = null;
+      notifyListeners();
+    } finally {
+      _isLoggingOut = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    _pushRefreshController.close();
+    super.dispose();
   }
 }
 
 // Kunci global untuk Navigator, agar bisa diakses dari mana saja.
 final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
 
-void main() async {
-  // Wajib ada ini jika fungsi main() diubah jadi async
-  WidgetsFlutterBinding.ensureInitialized(); 
+Future<void> _initFirebaseSafely() async {
+  try {
+    await Firebase.initializeApp();
+  } catch (e) {
+    if (kDebugMode) log('Gagal inisialisasi Firebase: $e');
+  }
+}
 
-  // Inisialisasi Firebase
-  await Firebase.initializeApp();
-  FirebaseMessaging.onBackgroundMessage(_firebaseBackgroundHandler);
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
 
-  // Buat channel notifikasi di perangkat.
-  await flutterLocalNotificationsPlugin
-      .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()
-      ?.createNotificationChannel(channel);
-
-  // Konfigurasi Firebase agar menggunakan setelan notifikasi foreground dari kita.
-  // Ini memungkinkan kita untuk menampilkan notifikasi kustom saat aplikasi terbuka.
-  await FirebaseMessaging.instance.setForegroundNotificationPresentationOptions(
-    alert: true,
-    badge: true,
-    sound: true,
-  );
-
-  // SAKRAL: Inisialisasi data format tanggal bahasa Indonesia
-  await initializeDateFormatting('id_ID', null); 
-  
   final authNotifier = AuthNotifier();
-  // Penting: Lakukan pengecekan login di sini, sebelum aplikasi berjalan
-  await authNotifier.checkAutoLogin();
+
+  // Jalankan inisialisasi penting secara paralel agar startup tetap cepat.
+  await Future.wait([
+    _initFirebaseSafely(),
+    initializeDateFormatting('id_ID', null),
+    authNotifier.checkAutoLogin(),
+  ]);
 
   runApp(
     MultiProvider(
       providers: [
         ChangeNotifierProvider.value(value: authNotifier),
-        // Berikan instance AuthNotifier ke ApiService
-        Provider(create: (_) => ApiService(authNotifier: authNotifier)),
+        Provider<ApiService>(
+          create: (_) => ApiService(authNotifier: authNotifier),
+          dispose: (_, apiService) => apiService.dispose(),
+        ),
       ],
       child: const MyApp(),
     ),
@@ -106,81 +130,164 @@ class MyApp extends StatefulWidget {
 }
 
 class _MyAppState extends State<MyApp> {
+  late final AuthNotifier _authNotifier;
+  late final ApiService _apiService;
+  StreamSubscription<RemoteMessage>? _onMessageSubscription;
+  StreamSubscription<RemoteMessage>? _onMessageOpenedSubscription;
+  StreamSubscription<String>? _onTokenRefreshSubscription;
+  String? _lastSyncedFcmToken;
+
   @override
   void initState() {
     super.initState();
-    _initFCM();
+    _authNotifier = context.read<AuthNotifier>();
+    _apiService = context.read<ApiService>();
+    _authNotifier.addListener(_onAuthStateChanged);
 
-    // Tambahkan listener ke AuthNotifier.
-    // Ini akan dieksekusi setiap kali status login berubah.
-    context.read<AuthNotifier>().addListener(_onAuthStateChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _initFCM();
+    });
   }
 
   @override
   void dispose() {
-    // Hapus listener saat widget tidak lagi digunakan untuk mencegah memory leak.
-    context.read<AuthNotifier>().removeListener(_onAuthStateChanged);
+    _authNotifier.removeListener(_onAuthStateChanged);
+    _onMessageSubscription?.cancel();
+    _onMessageOpenedSubscription?.cancel();
+    _onTokenRefreshSubscription?.cancel();
     super.dispose();
   }
 
-  /// Inisialisasi Firebase Cloud Messaging (FCM)
+  /// Inisialisasi Firebase Cloud Messaging (FCM) & notifikasi lokal secara asinkron.
+  /// Setiap langkah diisolasi agar kegagalan satu langkah tidak mematikan listener FCM.
   Future<void> _initFCM() async {
-    // 1. Minta izin notifikasi ke pengguna
-    await FirebaseMessaging.instance.requestPermission();
+    if (Firebase.apps.isEmpty) return;
 
-    // 2. Ambil token unik perangkat ini
-    final String? token = await FirebaseMessaging.instance.getToken();
+    // 1. Inisialisasi plugin notifikasi lokal & channel Android
+    try {
+      const initSettings = InitializationSettings(
+        android: AndroidInitializationSettings('@mipmap/ic_launcher'),
+      );
+      await flutterLocalNotificationsPlugin.initialize(settings: initSettings);
 
-    if (token != null) {
-      // 3. Cetak token ke konsol untuk debugging
-      print('====== TOKEN FCM HP INI ======');
-      print(token);
-      print('==============================');
-
-      // 4. Kirim token ke backend jika user SUDAH dalam keadaan login saat aplikasi dibuka.
-      // Menggunakan `context.read` adalah cara aman untuk mengakses provider di dalam initState.
-      final auth = context.read<AuthNotifier>();
-      if (auth.token != null) {
-        final apiService = context.read<ApiService>();
-        await apiService.updateFCMToken(token);
-      }
+      final androidPlugin = flutterLocalNotificationsPlugin
+          .resolvePlatformSpecificImplementation<
+              AndroidFlutterLocalNotificationsPlugin>();
+      await androidPlugin?.createNotificationChannel(channel);
+      await androidPlugin?.requestNotificationsPermission();
+    } catch (e) {
+      if (kDebugMode) log('Gagal setup flutter_local_notifications: $e');
     }
 
-    // 5. Tambahkan listener untuk pesan yang masuk saat aplikasi terbuka (foreground)
-    FirebaseMessaging.onMessage.listen((RemoteMessage message) {
-      print('Ada pesan masuk di foreground: ${message.notification?.title}');
-      RemoteNotification? notification = message.notification;
-      AndroidNotification? android = message.notification?.android;
+    // 2. Konfigurasi tampilan notifikasi foreground & minta izin FCM
+    try {
+      await FirebaseMessaging.instance
+          .setForegroundNotificationPresentationOptions(
+        alert: true,
+        badge: true,
+        sound: true,
+      );
+      await FirebaseMessaging.instance.requestPermission(
+        alert: true,
+        badge: true,
+        sound: true,
+      );
+    } catch (e) {
+      if (kDebugMode) log('Gagal request permission FCM: $e');
+    }
 
-      // Jika ada notifikasi, tampilkan menggunakan flutter_local_notifications
-      if (notification != null && android != null) {
+    // 3. Daftarkan listener foreground & saat notifikasi ditekan dari background
+    _onMessageSubscription?.cancel();
+    _onMessageSubscription =
+        FirebaseMessaging.onMessage.listen((RemoteMessage message) {
+      if (kDebugMode) {
+        log('Ada pesan masuk di foreground: ${message.notification?.title}');
+      }
+
+      // Beri tahu dashboard agar langsung memperbarui data secara real-time
+      _authNotifier.notifyPushReceived();
+
+      final RemoteNotification? notification = message.notification;
+      final String? title =
+          notification?.title ?? message.data['title']?.toString();
+      final String? body =
+          notification?.body ?? message.data['body']?.toString();
+
+      if (title != null || body != null) {
         flutterLocalNotificationsPlugin.show(
-          id: notification.hashCode,
-          title: notification.title,
-          body: notification.body,
+          id: message.messageId?.hashCode ??
+              DateTime.now().millisecondsSinceEpoch.remainder(100000),
+          title: title ?? 'Pemberitahuan',
+          body: body ?? '',
           notificationDetails: NotificationDetails(
             android: AndroidNotificationDetails(
               channel.id,
               channel.name,
               channelDescription: channel.description,
-              icon: 'launch_background', // Pastikan ada drawable 'launch_background'
+              importance: Importance.max,
+              priority: Priority.high,
+              playSound: true,
+              enableVibration: true,
+              icon: '@mipmap/ic_launcher',
             ),
           ),
         );
       }
     });
+
+    _onMessageOpenedSubscription?.cancel();
+    _onMessageOpenedSubscription =
+        FirebaseMessaging.onMessageOpenedApp.listen((RemoteMessage message) {
+      _authNotifier.notifyPushReceived();
+    });
+
+    // 4. Dengarkan pembaruan token FCM otomatis
+    _onTokenRefreshSubscription?.cancel();
+    _onTokenRefreshSubscription =
+        FirebaseMessaging.instance.onTokenRefresh.listen((newToken) {
+      _syncFcmTokenIfLoggedIn(newToken);
+    });
+
+    // 5. Ambil token unik perangkat ini dan sinkronkan jika sudah login
+    try {
+      final String? token = await FirebaseMessaging.instance.getToken();
+      if (token != null) {
+        if (kDebugMode) {
+          log('FCM Token perangkat: $token');
+        }
+        await _syncFcmTokenIfLoggedIn(token);
+      }
+    } catch (e) {
+      if (kDebugMode) log('Gagal mengambil FCM token: $e');
+    }
   }
 
-  /// Fungsi yang akan dipanggil setiap kali status autentikasi berubah.
-  void _onAuthStateChanged() async {
-    final auth = context.read<AuthNotifier>();
-    // Jika user baru saja login (token menjadi tidak null)
-    if (auth.token != null) {
+  /// Mengirim FCM token hanya jika user login dan belum berhasil tersinkronisasi.
+  Future<void> _syncFcmTokenIfLoggedIn(String fcmToken) async {
+    if (_authNotifier.token == null || _lastSyncedFcmToken == fcmToken) return;
+    final success = await _apiService.updateFCMToken(fcmToken);
+    if (success) {
+      _lastSyncedFcmToken = fcmToken;
+    }
+  }
+
+  /// Fungsi yang dipanggil saat status autentikasi berubah.
+  Future<void> _onAuthStateChanged() async {
+    if (_authNotifier.token == null) {
+      _lastSyncedFcmToken = null;
+      _apiService.clearCache();
+      return;
+    }
+
+    if (Firebase.apps.isEmpty) return;
+    try {
       final String? fcmToken = await FirebaseMessaging.instance.getToken();
       if (fcmToken != null) {
-        final apiService = context.read<ApiService>();
-        print('User baru login, mengirimkan FCM token ke backend...');
-        await apiService.updateFCMToken(fcmToken);
+        await _syncFcmTokenIfLoggedIn(fcmToken);
+      }
+    } catch (e) {
+      if (kDebugMode) {
+        log('Gagal mengambil FCM token saat login: $e');
       }
     }
   }
@@ -188,23 +295,22 @@ class _MyAppState extends State<MyApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-        title: 'Sistem Poin Pelanggaran',
-        navigatorKey: navigatorKey, // Daftarkan navigatorKey di sini
-        debugShowCheckedModeBanner: false,
-        theme: ThemeData(
-          primaryColor: const Color(0xFF0F172A), // Slate 900
-          colorScheme: ColorScheme.fromSeed(
-            seedColor: const Color(0xFF10B981), // Emerald 500
-          ),
-          useMaterial3: true,
+      title: 'Sistem Poin Pelanggaran',
+      navigatorKey: navigatorKey,
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        primaryColor: const Color(0xFF0F172A), // Slate 900
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFF10B981), // Emerald 500
         ),
-        // Gunakan Consumer untuk secara reaktif memilih halaman yang ditampilkan
-        home: Consumer<AuthNotifier>(
-          builder: (context, auth, _) {
-            // Jika token ada, tampilkan Dashboard. Jika tidak, tampilkan Login.
-            return auth.token != null ? const ParentDashboardPage() : const LoginPage();
-          },
-        ),
+        useMaterial3: true,
+      ),
+      home: Selector<AuthNotifier, bool>(
+        selector: (_, auth) => auth.token != null,
+        builder: (context, isLoggedIn, _) {
+          return isLoggedIn ? const ParentDashboardPage() : const LoginPage();
+        },
+      ),
     );
   }
 }

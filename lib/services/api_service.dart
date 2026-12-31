@@ -1,168 +1,314 @@
-import 'dart:io' show Platform;
 import 'dart:developer';
+import 'dart:io' show Platform;
+
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-import 'package:mobile_ortu/main.dart'; // Import main.dart untuk AuthNotifier
+import 'package:mobile_ortu/main.dart';
 
 class ApiService {
-  final Dio _dio = Dio();
+  static const Duration _cacheTtl = Duration(minutes: 10);
+  static const String _envBaseUrl = String.fromEnvironment('API_BASE_URL');
+
   final FlutterSecureStorage _storage = const FlutterSecureStorage();
   final AuthNotifier _authNotifier;
+  late final Dio _dio;
 
-  // Secara dinamis menentukan baseUrl.
-  // Gunakan 10.0.2.2 untuk emulator Android agar bisa terhubung ke localhost komputer.
-  // Gunakan localhost untuk platform lain (iOS simulator, desktop, dll).
-  final String baseUrl = Platform.isAndroid ? 'http://10.0.2.2:3000' : 'http://127.0.0.1:3000';
+  // Daftar kandidat server backend:
+  // 1. --dart-define=API_BASE_URL=... jika disetel manual
+  // 2. http://127.0.0.1:3000 (USB debugging HP fisik & emulator via `adb reverse tcp:3000 tcp:3000`)
+  // 3. http://192.168.1.17:3000 (IP LAN Wi-Fi lokal PC saat tanpa kabel USB)
+  // 4. http://10.0.2.2:3000 (fallback khusus Android Emulator)
+  late final List<String> _candidateBaseUrls;
+  late String _baseUrl;
+  String? _lastLoginError;
 
-  ApiService({required AuthNotifier authNotifier}) : _authNotifier = authNotifier {
-    // Interceptor untuk menambahkan token secara otomatis ke setiap request
-    _dio.interceptors.add(InterceptorsWrapper(
-      onRequest: (options, handler) async {
-        // Selalu set header Accept
-        options.headers['Accept'] = 'application/json';
+  String get baseUrl => _baseUrl;
+  String? get lastLoginError => _lastLoginError;
 
-        // Baca token dari storage
-        final token = await _storage.read(key: 'jwt_token');
+  // Cache memori untuk data statis/jarang berubah agar tidak mengulang request & parsing JSON.
+  List<dynamic>? _cachedSchedules;
+  DateTime? _schedulesCachedAt;
+  List<dynamic>? _cachedViolationRules;
+  DateTime? _rulesCachedAt;
 
-        // Jika token ada, tambahkan ke header Authorization
-        if (token != null) {
-          options.headers['Authorization'] = 'Bearer $token';
+  ApiService({required this._authNotifier}) {
+    if (_envBaseUrl.isNotEmpty) {
+      _candidateBaseUrls = [_envBaseUrl];
+    } else if (!kIsWeb && Platform.isAndroid) {
+      _candidateBaseUrls = const [
+        'http://127.0.0.1:3000',
+        'http://192.168.1.17:3000',
+        'http://10.0.2.2:3000',
+      ];
+    } else {
+      _candidateBaseUrls = const ['http://127.0.0.1:3000'];
+    }
+    _baseUrl = _candidateBaseUrls.first;
+
+    _dio = Dio(
+      BaseOptions(
+        baseUrl: _baseUrl,
+        connectTimeout: const Duration(seconds: 6),
+        receiveTimeout: const Duration(seconds: 15),
+        sendTimeout: const Duration(seconds: 10),
+        headers: const {'Accept': 'application/json'},
+      ),
+    );
+
+    _dio.interceptors.add(
+      InterceptorsWrapper(
+        onRequest: (options, handler) async {
+          // Baca token dari memori terlebih dahulu agar menghindari dekripsi Android Keystore berulang.
+          final token =
+              _authNotifier.token ?? await _storage.read(key: 'jwt_token');
+
+          if (token != null && token.isNotEmpty) {
+            options.headers['Authorization'] = 'Bearer $token';
+          }
+
+          return handler.next(options);
+        },
+        onError: (DioException e, handler) async {
+          // Coba fallback baseUrl secara otomatis bila gagal koneksi (misal pindah antara USB, Wi-Fi, atau emulator)
+          final bool alreadyRetried =
+              e.requestOptions.extra['_retriedFallback'] == true;
+          if (!alreadyRetried && _isConnectivityError(e)) {
+            final switched = await _switchToReachableBaseUrl();
+            if (switched) {
+              try {
+                final retryOptions = e.requestOptions;
+                retryOptions.baseUrl = _baseUrl;
+                retryOptions.extra['_retriedFallback'] = true;
+                final response = await _dio.fetch<dynamic>(retryOptions);
+                return handler.resolve(response);
+              } on DioException catch (retryErr) {
+                return handler.next(retryErr);
+              }
+            }
+          }
+
+          final isLoginRequest = e.requestOptions.path.contains('/api/auth/login');
+          if (e.response?.statusCode == 401 && !isLoginRequest) {
+            if (kDebugMode) {
+              log('Token tidak valid atau kedaluwarsa. Melakukan logout...');
+            }
+            clearCache();
+            await _authNotifier.logout();
+            // WAJIB reject agar Future yang menunggu tidak menggantung (memory leak) di Dio 5.
+            return handler.reject(e);
+          }
+          return handler.next(e);
+        },
+      ),
+    );
+  }
+
+  bool _isConnectivityError(DioException e) {
+    return e.type == DioExceptionType.connectionError ||
+        e.type == DioExceptionType.connectionTimeout ||
+        (e.type == DioExceptionType.unknown && e.response == null);
+  }
+
+  /// Mencari kandidat baseUrl lain yang dapat dijangkau ketika baseUrl aktif gagal terkoneksi.
+  Future<bool> _switchToReachableBaseUrl() async {
+    if (_candidateBaseUrls.length <= 1) return false;
+
+    final probeDio = Dio(
+      BaseOptions(
+        connectTimeout: const Duration(seconds: 2),
+        receiveTimeout: const Duration(seconds: 2),
+      ),
+    );
+
+    try {
+      for (final candidate in _candidateBaseUrls) {
+        if (candidate == _baseUrl) continue;
+        try {
+          final res = await probeDio.get<dynamic>('$candidate/');
+          if (res.statusCode != null && res.statusCode! < 500) {
+            _baseUrl = candidate;
+            _dio.options.baseUrl = candidate;
+            if (kDebugMode) {
+              log('Berhasil beralih baseUrl backend ke: $candidate');
+            }
+            return true;
+          }
+        } catch (_) {
+          // Lanjut cek kandidat berikutnya
         }
+      }
+      return false;
+    } finally {
+      probeDio.close();
+    }
+  }
 
-        // Lanjutkan request
-        return handler.next(options);
-      },
-      onError: (DioException e, handler) async {
-        // Jika respons adalah 401 (Unauthorized)
-        if (e.response?.statusCode == 401) {
-          log("Token tidak valid atau kedaluwarsa. Melakukan logout...");
-          // Panggil fungsi logout dari AuthNotifier
-          await _authNotifier.logout();
-          // Jangan lanjutkan error ke UI, karena sudah ditangani dengan logout.
-          return; // Keluar dari interceptor
-        }
-        // Untuk error lain, teruskan saja agar bisa ditangani oleh UI jika perlu.
-        return handler.next(e);
-      },
-    ));
+  List<dynamic> _extractList(dynamic raw) {
+    if (raw is List<dynamic>) return raw;
+    if (raw is Map && raw['data'] is List<dynamic>) {
+      return raw['data'] as List<dynamic>;
+    }
+    return const [];
+  }
+
+  bool _isCacheValid(DateTime? cachedAt) {
+    if (cachedAt == null) return false;
+    return DateTime.now().difference(cachedAt) < _cacheTtl;
+  }
+
+  /// Menghapus seluruh cache data di memori (misal saat logout atau ganti akun).
+  void clearCache() {
+    _cachedSchedules = null;
+    _schedulesCachedAt = null;
+    _cachedViolationRules = null;
+    _rulesCachedAt = null;
+  }
+
+  /// Menutup HTTP client saat provider dihapus untuk membebaskan koneksi/socket.
+  void dispose() {
+    clearCache();
+    _dio.close();
   }
 
   /// Fungsi untuk login.
-  /// Mengembalikan true jika berhasil, false jika gagal.
+  /// Mengembalikan true jika berhasil, false jika gagal (detail error tersedia di [lastLoginError]).
   Future<bool> login(String username, String password) async {
+    _lastLoginError = null;
     try {
-      final response = await _dio.post(
-        '$baseUrl/api/auth/login',
+      final response = await _dio.post<dynamic>(
+        '/api/auth/login',
         data: {'username': username, 'password': password},
       );
 
-      if (response.statusCode == 200 && response.data['token'] != null) {
-        // Jika berhasil, simpan token dan kembalikan true
-        await _storage.write(key: 'jwt_token', value: response.data['token']);
+      final data = response.data;
+      if (response.statusCode == 200 &&
+          data is Map &&
+          data['token'] is String) {
+        clearCache();
+        await _authNotifier.setToken(data['token'] as String);
         return true;
-      } else {
-        // Jika respons tidak sesuai harapan
-        return false;
       }
+      _lastLoginError = 'Respons server tidak valid saat login.';
+      return false;
     } on DioException catch (e) {
-      // Jika terjadi error saat request (misal: password salah, server down)
-      log('Login error', error: e);
+      if (kDebugMode) {
+        log('Login error (baseUrl=$_baseUrl)', error: e);
+      }
+      final respData = e.response?.data;
+      if (respData is Map && respData['message'] is String) {
+        _lastLoginError = respData['message'] as String;
+      } else if (_isConnectivityError(e)) {
+        _lastLoginError =
+            'Tidak dapat terhubung ke server ($_baseUrl). Pastikan backend menyala & jalankan adb reverse tcp:3000 tcp:3000 atau gunakan Wi-Fi yang sama.';
+      } else {
+        _lastLoginError = 'Login gagal. Periksa kembali username dan password Anda.';
+      }
       return false;
     }
   }
 
-  /// Mengambil daftar semua pelanggaran.
-  Future<dynamic> getViolations() async {
+  /// Mengambil daftar semua pelanggaran siswa yang terhubung.
+  Future<List<dynamic>> getViolations() async {
     try {
-      final response = await _dio.get(
-        '$baseUrl/api/violations',
-      );
-      return response.data;
+      final response = await _dio.get<dynamic>('/api/violations');
+      return _extractList(response.data);
     } on DioException catch (e) {
-      // Menangani error spesifik dari Dio
-      log('Error fetching violations', error: e);
-      // Melempar kembali error agar UI bisa menanganinya
+      if (kDebugMode) {
+        log('Error fetching violations', error: e);
+      }
       rethrow;
     }
   }
 
-  /// Mengambil daftar semua data presensi.
-  Future<dynamic> getAttendances() async {
+  /// Mengambil daftar semua data presensi siswa yang terhubung.
+  Future<List<dynamic>> getAttendances() async {
     try {
-      final response = await _dio.get(
-        '$baseUrl/api/attendances', // Asumsi endpoint presensi
-      );
-      return response.data;
+      final response = await _dio.get<dynamic>('/api/attendances');
+      return _extractList(response.data);
     } on DioException catch (e) {
-      // Menangani error spesifik dari Dio
-      log('Error fetching attendances', error: e);
-      // Melempar kembali error agar UI bisa menanganinya
+      if (kDebugMode) {
+        log('Error fetching attendances', error: e);
+      }
       rethrow;
     }
   }
 
-  /// Mengambil daftar semua jadwal pelajaran.
-  Future<dynamic> getSchedules() async {
+  /// Mengambil daftar jadwal pelajaran (memanfaatkan cache memori selama 10 menit).
+  Future<List<dynamic>> getSchedules({bool forceRefresh = false}) async {
+    if (!forceRefresh &&
+        _cachedSchedules != null &&
+        _isCacheValid(_schedulesCachedAt)) {
+      return _cachedSchedules!;
+    }
+
     try {
-      final response = await _dio.get(
-        '$baseUrl/api/schedules', // Asumsi endpoint jadwal
-      );
-      return response.data;
+      final response = await _dio.get<dynamic>('/api/schedules');
+      final list = _extractList(response.data);
+      _cachedSchedules = list;
+      _schedulesCachedAt = DateTime.now();
+      return list;
     } on DioException catch (e) {
-      // Menangani error spesifik dari Dio
-      log('Error fetching schedules', error: e);
-      // Melempar kembali error agar UI bisa menanganinya
+      if (kDebugMode) {
+        log('Error fetching schedules', error: e);
+      }
       rethrow;
     }
   }
 
   /// Mengambil daftar siswa yang terhubung dengan orang tua.
-  Future<dynamic> getStudents() async {
+  Future<List<dynamic>> getStudents() async {
     try {
-      final response = await _dio.get(
-        '$baseUrl/api/students', // Asumsi endpoint untuk data siswa
-      );
-      return response.data;
+      final response = await _dio.get<dynamic>('/api/students');
+      return _extractList(response.data);
     } on DioException catch (e) {
-      // Menangani error spesifik dari Dio
-      log('Error fetching students', error: e);
-      // Melempar kembali error agar UI bisa menanganinya
+      if (kDebugMode) {
+        log('Error fetching students', error: e);
+      }
       rethrow;
     }
   }
 
-  /// Mengambil daftar semua aturan pelanggaran.
-  Future<dynamic> getViolationRules() async {
+  /// Mengambil daftar semua aturan pelanggaran (memanfaatkan cache memori selama 10 menit).
+  Future<List<dynamic>> getViolationRules({bool forceRefresh = false}) async {
+    if (!forceRefresh &&
+        _cachedViolationRules != null &&
+        _isCacheValid(_rulesCachedAt)) {
+      return _cachedViolationRules!;
+    }
+
     try {
-      final response = await _dio.get(
-        '$baseUrl/api/violation-rules', // Endpoint untuk aturan
-      );
-      return response.data;
+      final response = await _dio.get<dynamic>('/api/violation-rules');
+      final list = _extractList(response.data);
+      _cachedViolationRules = list;
+      _rulesCachedAt = DateTime.now();
+      return list;
     } on DioException catch (e) {
-      // Menangani error spesifik dari Dio
-      log('Error fetching violation rules', error: e);
-      // Melempar kembali error agar UI bisa menanganinya
+      if (kDebugMode) {
+        log('Error fetching violation rules', error: e);
+      }
       rethrow;
     }
   }
 
   /// Mengirimkan FCM token ke backend untuk disimpan.
-  Future<void> updateFCMToken(String fcmToken) async {
-    // Token JWT akan ditambahkan secara otomatis oleh interceptor.
+  /// Mengembalikan true jika berhasil tersimpan di server.
+  Future<bool> updateFCMToken(String fcmToken) async {
     try {
-      // Menggunakan PUT sesuai dengan definisi di userRoutes.js
-      await _dio.put(
-        '$baseUrl/api/users/fcm-token',
+      final response = await _dio.put<dynamic>(
+        '/api/users/fcm-token',
         data: {'fcmToken': fcmToken},
       );
-      log('FCM token berhasil dikirim ke backend.');
+      final ok = response.statusCode == 200;
+      if (kDebugMode && ok) {
+        log('FCM token berhasil dikirim ke backend.');
+      }
+      return ok;
     } on DioException catch (e) {
-      // Jangan rethrow error jika status 401, karena sudah ditangani interceptor.
-      // Untuk error lain, kita hanya log saja agar tidak mengganggu user.
-      log('Gagal mengirim FCM token: ${e.message}');
+      if (kDebugMode) {
+        log('Gagal mengirim FCM token: ${e.message}');
+      }
+      return false;
     }
   }
-
-  // Anda bisa menambahkan kembali fungsi getParentDashboardData di sini jika diperlukan
-  // ...
 }
