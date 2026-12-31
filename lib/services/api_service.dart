@@ -17,7 +17,7 @@ class ApiService {
   // Daftar kandidat server backend:
   // 1. --dart-define=API_BASE_URL=... jika disetel manual
   // 2. http://127.0.0.1:3000 (USB debugging HP fisik & emulator via `adb reverse tcp:3000 tcp:3000`)
-  // 3. http://192.168.1.17:3000 (IP LAN Wi-Fi lokal PC saat tanpa kabel USB)
+  // 3. http://192.168.1.29:3000 (IP LAN Wi-Fi lokal PC saat tanpa kabel USB)
   // 4. http://10.0.2.2:3000 (fallback khusus Android Emulator)
   late final List<String> _candidateBaseUrls;
   late String _baseUrl;
@@ -31,6 +31,8 @@ class ApiService {
   DateTime? _schedulesCachedAt;
   List<dynamic>? _cachedViolationRules;
   DateTime? _rulesCachedAt;
+  List<dynamic>? _cachedAchievements;
+  DateTime? _achievementsCachedAt;
 
   ApiService({required this._authNotifier}) {
     if (_envBaseUrl.isNotEmpty) {
@@ -38,7 +40,7 @@ class ApiService {
     } else if (!kIsWeb && Platform.isAndroid) {
       _candidateBaseUrls = const [
         'http://127.0.0.1:3000',
-        'http://192.168.1.17:3000',
+        'http://192.168.1.29:3000',
         'http://10.0.2.2:3000',
       ];
     } else {
@@ -163,6 +165,8 @@ class ApiService {
     _schedulesCachedAt = null;
     _cachedViolationRules = null;
     _rulesCachedAt = null;
+    _cachedAchievements = null;
+    _achievementsCachedAt = null;
   }
 
   /// Menutup HTTP client saat provider dihapus untuk membebaskan koneksi/socket.
@@ -286,6 +290,28 @@ class ApiService {
     } on DioException catch (e) {
       if (kDebugMode) {
         log('Error fetching violation rules', error: e);
+      }
+      rethrow;
+    }
+  }
+
+  /// Mengambil daftar semua master prestasi pengurang poin (memanfaatkan cache memori selama 10 menit).
+  Future<List<dynamic>> getAchievements({bool forceRefresh = false}) async {
+    if (!forceRefresh &&
+        _cachedAchievements != null &&
+        _isCacheValid(_achievementsCachedAt)) {
+      return _cachedAchievements!;
+    }
+
+    try {
+      final response = await _dio.get<dynamic>('/api/achievements');
+      final list = _extractList(response.data);
+      _cachedAchievements = list;
+      _achievementsCachedAt = DateTime.now();
+      return list;
+    } on DioException catch (e) {
+      if (kDebugMode) {
+        log('Error fetching achievements', error: e);
       }
       rethrow;
     }

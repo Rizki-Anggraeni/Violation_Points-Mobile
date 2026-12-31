@@ -6,12 +6,15 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:mobile_ortu/main.dart';
+import 'package:mobile_ortu/pages/achievements_page.dart';
 import 'package:mobile_ortu/pages/violation_history_page.dart';
 import 'package:mobile_ortu/pages/violation_rules_page.dart';
 import 'package:mobile_ortu/services/api_service.dart';
+import 'package:mobile_ortu/theme/app_theme.dart';
 import 'package:provider/provider.dart';
 
 class _ScheduleDisplayItem {
+  final int period;
   final String subject;
   final String timeRange;
   final String status;
@@ -19,6 +22,7 @@ class _ScheduleDisplayItem {
   final int endMinutes;
 
   const _ScheduleDisplayItem({
+    required this.period,
     required this.subject,
     required this.timeRange,
     required this.status,
@@ -30,11 +34,13 @@ class _ScheduleDisplayItem {
 class _ViolationDisplayItem {
   final String name;
   final int points;
+  final bool isAchievement;
   final String formattedTime;
 
   const _ViolationDisplayItem({
     required this.name,
     required this.points,
+    required this.isAchievement,
     required this.formattedTime,
   });
 }
@@ -88,6 +94,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage>
   List<_ScheduleDisplayItem> _scheduleItems = const [];
   List<_ViolationDisplayItem> _todayViolationItems = const [];
   List<_ViolationDisplayItem> _recentViolationItems = const [];
+  int _selectedStudentRecordCount = 0;
 
   @override
   void initState() {
@@ -300,6 +307,36 @@ class _ParentDashboardPageState extends State<ParentDashboardPage>
     }
   }
 
+  _ViolationDisplayItem _mapViolationItem(
+    Map<String, dynamic> vMap,
+    String formattedTime,
+  ) {
+    final rule = vMap['rule_id'];
+    final achievement = vMap['achievement_id'];
+    final recordType = vMap['record_type']?.toString();
+
+    final int points = (rule is Map && rule['points'] is num)
+        ? (rule['points'] as num).toInt()
+        : (achievement is Map && achievement['points_reduction'] is num)
+            ? -(achievement['points_reduction'] as num).abs().toInt()
+            : 0;
+
+    final bool isAchievement = recordType == 'achievement' || points < 0;
+
+    final String name = (rule is Map ? rule['violation_name']?.toString() : null) ??
+        (achievement is Map
+            ? achievement['achievement_name']?.toString()
+            : null) ??
+        (isAchievement ? 'Catatan Prestasi' : 'Catatan Pelanggaran');
+
+    return _ViolationDisplayItem(
+      name: name,
+      points: points,
+      isAchievement: isAchievement,
+      formattedTime: formattedTime,
+    );
+  }
+
   /// Memproses & memfilter semua data sekali di luar build() untuk performa optimal.
   void _recomputeDisplayData() {
     _formattedSelectedDate = _fullDateFormat.format(_selectedDate);
@@ -309,6 +346,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage>
       _scheduleItems = const [];
       _todayViolationItems = const [];
       _recentViolationItems = const [];
+      _selectedStudentRecordCount = 0;
       return;
     }
 
@@ -331,13 +369,13 @@ class _ParentDashboardPageState extends State<ParentDashboardPage>
       final scheduleId = _extractId(rawAtt['schedule_id']);
       if (scheduleId != null) {
         attendanceStatusByScheduleId[scheduleId] =
-            rawAtt['status']?.toString() ?? 'Belum ada data';
+            rawAtt['status']?.toString() ?? 'Belum Ada Info';
       }
     }
 
     // 2. Filter jadwal untuk hari terpilih & pasangkan status presensi dalam O(1).
     final dayNameLower = _dayNameFormat.format(_selectedDate).toLowerCase();
-    final List<_ScheduleDisplayItem> nextSchedules = [];
+    final List<_ScheduleDisplayItem> rawSchedules = [];
     for (final rawSchedule in _schedules) {
       if (rawSchedule is! Map) continue;
       final scheduleDay = rawSchedule['day']?.toString().toLowerCase();
@@ -359,13 +397,14 @@ class _ParentDashboardPageState extends State<ParentDashboardPage>
           : ((scheduleId != null
                   ? attendanceStatusByScheduleId[scheduleId]
                   : null) ??
-              'Belum ada data');
+              'Belum Ada Info');
 
       final startTime = rawSchedule['start_time'];
       final endTime = rawSchedule['end_time'];
 
-      nextSchedules.add(
+      rawSchedules.add(
         _ScheduleDisplayItem(
+          period: 0,
           subject: subject,
           timeRange: '${startTime ?? '-'} - ${endTime ?? '-'}',
           status: status,
@@ -376,13 +415,25 @@ class _ParentDashboardPageState extends State<ParentDashboardPage>
     }
 
     // Urutkan jadwal berdasarkan jam pelajaran paling pagi di atas.
-    nextSchedules.sort((a, b) {
+    rawSchedules.sort((a, b) {
       final startDiff = a.startMinutes.compareTo(b.startMinutes);
       if (startDiff != 0) return startDiff;
       return a.endMinutes.compareTo(b.endMinutes);
     });
 
-    // 3. Parse tanggal pelanggaran siswa sekali saja untuk filter hari ini & 5 terbaru.
+    final List<_ScheduleDisplayItem> nextSchedules = [
+      for (int i = 0; i < rawSchedules.length; i++)
+        _ScheduleDisplayItem(
+          period: i + 1,
+          subject: rawSchedules[i].subject,
+          timeRange: rawSchedules[i].timeRange,
+          status: rawSchedules[i].status,
+          startMinutes: rawSchedules[i].startMinutes,
+          endMinutes: rawSchedules[i].endMinutes,
+        ),
+    ];
+
+    // 3. Parse tanggal catatan pelanggaran & prestasi siswa sekali saja.
     final List<_ParsedViolation> studentViolations = [];
     final List<_ViolationDisplayItem> todayItems = [];
 
@@ -392,21 +443,17 @@ class _ParentDashboardPageState extends State<ParentDashboardPage>
 
       final vMap = Map<String, dynamic>.from(rawV);
       final parsedDate =
-          DateTime.tryParse(vMap['createdAt']?.toString() ?? '')?.toLocal() ??
+          DateTime.tryParse((vMap['createdAt'] ?? vMap['date'])?.toString() ?? '')
+                  ?.toLocal() ??
               DateTime.fromMillisecondsSinceEpoch(0);
 
       studentViolations.add(_ParsedViolation(vMap, parsedDate));
 
       if (_isSameLocalDay(parsedDate, _selectedDate)) {
-        final rule = vMap['rule_id'];
         todayItems.add(
-          _ViolationDisplayItem(
-            name: (rule is Map ? rule['violation_name']?.toString() : null) ??
-                'Nama Pelanggaran Tidak Diketahui',
-            points: (rule is Map && rule['points'] is num)
-                ? (rule['points'] as num).toInt()
-                : 0,
-            formattedTime: 'Dicatat pukul ${_timeFormat.format(parsedDate)}',
+          _mapViolationItem(
+            vMap,
+            'Dicatat pukul ${_timeFormat.format(parsedDate)} WIB',
           ),
         );
       }
@@ -414,22 +461,20 @@ class _ParentDashboardPageState extends State<ParentDashboardPage>
 
     studentViolations.sort((a, b) => b.date.compareTo(a.date));
 
-    final List<_ViolationDisplayItem> recentItems =
-        studentViolations.take(5).map((item) {
-      final rule = item.raw['rule_id'];
-      return _ViolationDisplayItem(
-        name: (rule is Map ? rule['violation_name']?.toString() : null) ??
-            'Nama Pelanggaran Tidak Diketahui',
-        points: (rule is Map && rule['points'] is num)
-            ? (rule['points'] as num).toInt()
-            : 0,
-        formattedTime: 'Dicatat pada ${_recentDateFormat.format(item.date)}',
-      );
-    }).toList(growable: false);
+    final List<_ViolationDisplayItem> recentItems = studentViolations
+        .take(5)
+        .map(
+          (item) => _mapViolationItem(
+            item.raw,
+            '${_recentDateFormat.format(item.date)} WIB',
+          ),
+        )
+        .toList(growable: false);
 
     _scheduleItems = nextSchedules;
     _todayViolationItems = todayItems;
     _recentViolationItems = recentItems;
+    _selectedStudentRecordCount = studentViolations.length;
   }
 
   Future<void> _selectDate(BuildContext context) async {
@@ -447,14 +492,41 @@ class _ParentDashboardPageState extends State<ParentDashboardPage>
   }
 
   void _onStudentChanged(Map<String, dynamic>? newValue) {
-    if (newValue == null ||
-        newValue['_id'] == _selectedStudent?['_id']) {
+    if (newValue == null || newValue['_id'] == _selectedStudent?['_id']) {
       return;
     }
     _selectedStudent = newValue;
     _selectedDate = DateTime.now();
     _recomputeDisplayData();
     setState(() {});
+  }
+
+  Future<void> _openViolationRules() async {
+    _stopAutoRefresh();
+    await Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => const ViolationRulesPage(),
+      ),
+    );
+    if (mounted) {
+      _fetchData(showLoadingIndicator: false);
+      _startAutoRefresh();
+    }
+  }
+
+  Future<void> _openAchievements() async {
+    _stopAutoRefresh();
+    await Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => const AchievementsPage(),
+      ),
+    );
+    if (mounted) {
+      _fetchData(showLoadingIndicator: false);
+      _startAutoRefresh();
+    }
   }
 
   Future<void> _openAllViolationHistory() async {
@@ -486,35 +558,42 @@ class _ParentDashboardPageState extends State<ParentDashboardPage>
     final selectedStudent = _selectedStudent;
 
     return Scaffold(
-      backgroundColor: Colors.grey[100],
       appBar: AppBar(
-        title: const Text(
-          'Dashboard Siswa',
-          style: TextStyle(fontWeight: FontWeight.bold),
+        title: const Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Portal Wali Murid',
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w700,
+                color: Colors.white,
+              ),
+            ),
+            Text(
+              'SMK Negeri Pringsurat',
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w400,
+                color: Color(0xFFCBD5E1),
+              ),
+            ),
+          ],
         ),
-        backgroundColor: Colors.grey[100],
-        foregroundColor: Colors.black87,
         actions: [
           IconButton(
-            icon: const Icon(Icons.gavel),
-            tooltip: 'Lihat Aturan',
-            onPressed: () async {
-              _stopAutoRefresh();
-              await Navigator.push(
-                context,
-                MaterialPageRoute<void>(
-                  builder: (_) => const ViolationRulesPage(),
-                ),
-              );
-              if (mounted) {
-                _fetchData(showLoadingIndicator: false);
-                _startAutoRefresh();
-              }
-            },
+            icon: const Icon(Icons.emoji_events_outlined, size: 22),
+            tooltip: 'Daftar Prestasi',
+            onPressed: _openAchievements,
           ),
           IconButton(
-            icon: const Icon(Icons.logout),
-            tooltip: 'Logout',
+            icon: const Icon(Icons.gavel_outlined, size: 22),
+            tooltip: 'Aturan Pelanggaran',
+            onPressed: _openViolationRules,
+          ),
+          IconButton(
+            icon: const Icon(Icons.logout, size: 22),
+            tooltip: 'Keluar',
             onPressed: () {
               _apiService.clearCache();
               _authNotifier.logout();
@@ -528,20 +607,29 @@ class _ParentDashboardPageState extends State<ParentDashboardPage>
             : _errorMessage != null
                 ? Center(
                     child: Padding(
-                      padding: const EdgeInsets.all(24.0),
+                      padding: const EdgeInsets.all(24),
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
+                          const Icon(
+                            Icons.cloud_off_outlined,
+                            size: 40,
+                            color: AppColors.danger,
+                          ),
+                          const SizedBox(height: 12),
                           Text(
                             _errorMessage!,
-                            style: const TextStyle(color: Colors.red),
+                            style: const TextStyle(
+                              color: AppColors.textSecondary,
+                              fontSize: 14,
+                            ),
                             textAlign: TextAlign.center,
                           ),
                           const SizedBox(height: 16),
                           ElevatedButton.icon(
                             onPressed: () =>
                                 _fetchData(forceRefreshStatic: true),
-                            icon: const Icon(Icons.refresh),
+                            icon: const Icon(Icons.refresh, size: 18),
                             label: const Text('Coba Lagi'),
                           ),
                         ],
@@ -549,12 +637,12 @@ class _ParentDashboardPageState extends State<ParentDashboardPage>
                     ),
                   )
                 : RefreshIndicator(
+                    color: AppColors.primary,
                     onRefresh: () => _fetchData(
                       showLoadingIndicator: false,
                       forceRefreshStatic: true,
                     ),
-                    // CustomScrollView + SliverList menggantikan nested ListView(shrinkWrap: true)
-                    // agar rendering item tetap lazy dan bebas lag saat scroll di perangkat mobile.
+                    // CustomScrollView + SliverList menjaga scrolling tetap ringan & lazy.
                     child: CustomScrollView(
                       physics: const AlwaysScrollableScrollPhysics(),
                       slivers: [
@@ -564,15 +652,25 @@ class _ParentDashboardPageState extends State<ParentDashboardPage>
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
-                                if (selectedStudent != null)
-                                  _ProfileCard(student: selectedStudent),
-                                if (_allStudents.length > 1)
-                                  _StudentSelector(
-                                    students: _allStudents,
-                                    selectedStudent: selectedStudent,
-                                    onChanged: _onStudentChanged,
+                                if (selectedStudent != null) ...[
+                                  _StudentIdentityCard(
+                                    student: selectedStudent,
+                                    allStudents: _allStudents,
+                                    onStudentChanged: _onStudentChanged,
                                   ),
-                                const SizedBox(height: 20),
+                                  const SizedBox(height: 12),
+                                  _SummaryMetricsRow(
+                                    student: selectedStudent,
+                                    recordCount: _selectedStudentRecordCount,
+                                  ),
+                                  const SizedBox(height: 12),
+                                ],
+                                // Tombol akses cepat Daftar Prestasi & Aturan Pelanggaran
+                                _QuickReferenceRow(
+                                  onOpenAchievements: _openAchievements,
+                                  onOpenRules: _openViolationRules,
+                                ),
+                                const SizedBox(height: 12),
                                 _DatePickerCard(
                                   formattedDate: _formattedSelectedDate,
                                   onTap: () => _selectDate(context),
@@ -580,7 +678,7 @@ class _ParentDashboardPageState extends State<ParentDashboardPage>
                                 const SizedBox(height: 20),
                                 if (selectedStudent != null)
                                   const _SectionHeader(
-                                    title: 'Jadwal & Presensi Hari Ini',
+                                    title: 'Jadwal & Status Presensi',
                                   ),
                               ],
                             ),
@@ -588,16 +686,13 @@ class _ParentDashboardPageState extends State<ParentDashboardPage>
                         ),
                         if (selectedStudent != null) ...[
                           if (_scheduleItems.isEmpty)
-                            SliverPadding(
-                              padding:
-                                  const EdgeInsets.symmetric(horizontal: 16),
+                            const SliverPadding(
+                              padding: EdgeInsets.symmetric(horizontal: 16),
                               sliver: SliverToBoxAdapter(
-                                child: _InfoCard(
-                                  icon: Icons.calendar_month_outlined,
+                                child: _EmptyStateCard(
+                                  icon: Icons.calendar_today_outlined,
                                   text:
-                                      'Tidak ada jadwal pelajaran pada hari ini.',
-                                  bgColor: Colors.grey[200]!,
-                                  textColor: Colors.black54,
+                                      'Tidak ada jadwal pelajaran pada tanggal ini.',
                                 ),
                               ),
                             )
@@ -616,21 +711,18 @@ class _ParentDashboardPageState extends State<ParentDashboardPage>
                             padding: EdgeInsets.fromLTRB(16, 20, 16, 0),
                             sliver: SliverToBoxAdapter(
                               child: _SectionHeader(
-                                title: 'Pelanggaran Hari Ini',
+                                title: 'Catatan Poin Hari Ini',
                               ),
                             ),
                           ),
                           if (_todayViolationItems.isEmpty)
-                            SliverPadding(
-                              padding:
-                                  const EdgeInsets.symmetric(horizontal: 16),
+                            const SliverPadding(
+                              padding: EdgeInsets.symmetric(horizontal: 16),
                               sliver: SliverToBoxAdapter(
-                                child: _InfoCard(
-                                  icon: Icons.verified_outlined,
+                                child: _EmptyStateCard(
+                                  icon: Icons.check_circle_outline,
                                   text:
-                                      'Tidak ada catatan pelanggaran pada tanggal ini.',
-                                  bgColor: Colors.green.shade800.withAlpha(26),
-                                  textColor: Colors.green[800]!,
+                                      'Tidak ada catatan pelanggaran atau prestasi pada tanggal ini.',
                                 ),
                               ),
                             )
@@ -649,40 +741,44 @@ class _ParentDashboardPageState extends State<ParentDashboardPage>
                             padding: const EdgeInsets.fromLTRB(16, 20, 16, 0),
                             sliver: SliverToBoxAdapter(
                               child: _SectionHeader(
-                                title: '5 Pelanggaran Terakhir',
-                                trailing: TextButton.icon(
+                                title: 'Riwayat Pelanggaran & Prestasi',
+                                trailing: TextButton(
                                   onPressed: _openAllViolationHistory,
-                                  icon: const Icon(Icons.history, size: 18),
-                                  label: const Text('Lihat Semua'),
                                   style: TextButton.styleFrom(
                                     padding: const EdgeInsets.symmetric(
-                                      horizontal: 10,
-                                      vertical: 6,
+                                      horizontal: 8,
+                                      vertical: 4,
                                     ),
-                                    visualDensity: VisualDensity.compact,
+                                    minimumSize: Size.zero,
+                                    tapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                  ),
+                                  child: const Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text('Lihat Semua'),
+                                      SizedBox(width: 4),
+                                      Icon(Icons.arrow_forward, size: 15),
+                                    ],
                                   ),
                                 ),
                               ),
                             ),
                           ),
                           if (_recentViolationItems.isEmpty)
-                            SliverPadding(
-                              padding:
-                                  const EdgeInsets.fromLTRB(16, 0, 16, 24),
+                            const SliverPadding(
+                              padding: EdgeInsets.fromLTRB(16, 0, 16, 24),
                               sliver: SliverToBoxAdapter(
-                                child: _InfoCard(
-                                  icon: Icons.history_edu_outlined,
+                                child: _EmptyStateCard(
+                                  icon: Icons.history_outlined,
                                   text:
-                                      'Tidak ada riwayat pelanggaran yang tercatat.',
-                                  bgColor: Colors.grey[200]!,
-                                  textColor: Colors.black54,
+                                      'Belum ada riwayat pelanggaran atau prestasi yang tercatat.',
                                 ),
                               ),
                             )
                           else
                             SliverPadding(
-                              padding:
-                                  const EdgeInsets.fromLTRB(16, 0, 16, 24),
+                              padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
                               sliver: SliverList.builder(
                                 itemCount: _recentViolationItems.length,
                                 itemBuilder: (context, index) => _ViolationTile(
@@ -708,17 +804,18 @@ class _SectionHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.only(bottom: 10),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
           Expanded(
             child: Text(
               title,
-              style: Theme.of(context)
-                  .textTheme
-                  .titleLarge
-                  ?.copyWith(fontWeight: FontWeight.bold),
+              style: const TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w700,
+                color: AppColors.textPrimary,
+              ),
             ),
           ),
           ?trailing,
@@ -728,10 +825,16 @@ class _SectionHeader extends StatelessWidget {
   }
 }
 
-class _ProfileCard extends StatelessWidget {
+class _StudentIdentityCard extends StatelessWidget {
   final Map<String, dynamic> student;
+  final List<Map<String, dynamic>> allStudents;
+  final ValueChanged<Map<String, dynamic>?> onStudentChanged;
 
-  const _ProfileCard({required this.student});
+  const _StudentIdentityCard({
+    required this.student,
+    required this.allStudents,
+    required this.onStudentChanged,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -739,139 +842,406 @@ class _ProfileCard extends StatelessWidget {
     final studentNis = student['nis']?.toString() ?? '-';
     final classObj = student['class_id'];
     final studentClass =
-        (classObj is Map ? classObj['name']?.toString() : null) ??
-            'Belum ada kelas';
-    final totalPoin = student['total_points']?.toString() ?? '0';
+        (classObj is Map ? classObj['name']?.toString() : null) ?? '-';
+    final teacherObj = student['homeroom_teacher'];
+    final teacherName =
+        teacherObj is Map ? teacherObj['name']?.toString() : null;
 
-    return RepaintBoundary(
-      child: Container(
-        padding: const EdgeInsets.all(20),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(20),
-          gradient: const LinearGradient(
-            colors: [Color(0xFF1E3A8A), Color(0xFF3B82F6)],
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-          ),
-          boxShadow: [
-            BoxShadow(
-              color: const Color(0xFF3B82F6).withAlpha(77),
-              blurRadius: 10,
-              offset: const Offset(0, 5),
-            ),
-          ],
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                const CircleAvatar(
-                  radius: 28,
-                  backgroundColor: Colors.white,
-                  child: Icon(
-                    Icons.person_outline,
-                    size: 32,
-                    color: Color(0xFF1E3A8A),
-                  ),
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  color: AppColors.surfaceMuted,
+                  borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+                  border: Border.all(color: AppColors.border),
                 ),
-                const SizedBox(width: 16),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        studentName,
-                        style: const TextStyle(
-                          fontSize: 20,
-                          fontWeight: FontWeight.bold,
-                          color: Colors.white,
-                        ),
+                child: const Icon(
+                  Icons.person_outline,
+                  color: AppColors.textMuted,
+                  size: 22,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      studentName,
+                      style: const TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.textPrimary,
                       ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'NIS: $studentNis · Kelas $studentClass',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: AppColors.textMuted,
+                      ),
+                    ),
+                    if (teacherName != null && teacherName.isNotEmpty) ...[
                       const SizedBox(height: 2),
                       Text(
-                        'NIS: $studentNis | $studentClass',
-                        style:
-                            TextStyle(color: Colors.blue[100], fontSize: 14),
+                        'Wali Kelas: $teacherName',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: AppColors.textMuted,
+                        ),
                       ),
                     ],
-                  ),
+                  ],
                 ),
-              ],
-            ),
-            const SizedBox(height: 20),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-              decoration: BoxDecoration(
-                color: Colors.black.withAlpha(26),
-                borderRadius: BorderRadius.circular(12),
               ),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  const Text(
-                    'Total Poin Pelanggaran',
-                    style: TextStyle(color: Colors.white, fontSize: 16),
+            ],
+          ),
+          if (allStudents.length > 1) ...[
+            const SizedBox(height: 12),
+            const Divider(height: 1),
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              decoration: BoxDecoration(
+                color: AppColors.surfaceMuted,
+                borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+                border: Border.all(color: AppColors.border),
+              ),
+              child: DropdownButtonHideUnderline(
+                child: DropdownButton<Map<String, dynamic>>(
+                  value: student,
+                  isExpanded: true,
+                  isDense: true,
+                  icon: const Icon(
+                    Icons.keyboard_arrow_down,
+                    color: AppColors.textMuted,
                   ),
-                  Text(
-                    totalPoin,
-                    style: const TextStyle(
-                      fontSize: 24,
-                      fontWeight: FontWeight.bold,
-                      color: Colors.white,
-                    ),
-                  ),
-                ],
+                  items: allStudents
+                      .map(
+                        (s) => DropdownMenuItem<Map<String, dynamic>>(
+                          value: s,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 8),
+                            child: Text(
+                              '${s['name'] ?? 'Siswa'} (NIS: ${s['nis'] ?? '-'})',
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w500,
+                                color: AppColors.textPrimary,
+                              ),
+                            ),
+                          ),
+                        ),
+                      )
+                      .toList(growable: false),
+                  onChanged: onStudentChanged,
+                ),
               ),
             ),
           ],
-        ),
+        ],
       ),
     );
   }
 }
 
-class _StudentSelector extends StatelessWidget {
-  final List<Map<String, dynamic>> students;
-  final Map<String, dynamic>? selectedStudent;
-  final ValueChanged<Map<String, dynamic>?> onChanged;
+class _SummaryMetricsRow extends StatelessWidget {
+  final Map<String, dynamic> student;
+  final int recordCount;
 
-  const _StudentSelector({
-    required this.students,
-    required this.selectedStudent,
-    required this.onChanged,
+  const _SummaryMetricsRow({
+    required this.student,
+    required this.recordCount,
   });
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      margin: const EdgeInsets.only(top: 16),
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.grey[300]!),
-      ),
-      child: DropdownButtonHideUnderline(
-        child: DropdownButton<Map<String, dynamic>>(
-          value: selectedStudent,
-          isExpanded: true,
-          icon: const Icon(Icons.switch_account_outlined, color: Colors.blue),
-          items: students
-              .map(
-                (student) => DropdownMenuItem<Map<String, dynamic>>(
-                  value: student,
-                  child: Text(
-                    student['name']?.toString() ?? 'Siswa',
-                    style: const TextStyle(
-                      fontWeight: FontWeight.w500,
-                      fontSize: 16,
-                    ),
+    const int maxPoints = 100;
+    final rawTotal = student['total_points'];
+    final int violationPoints = rawTotal is num
+        ? rawTotal.toInt()
+        : (int.tryParse(rawTotal?.toString() ?? '0') ?? 0);
+    final int remainingPoints = (maxPoints - violationPoints).clamp(0, maxPoints);
+
+    final String statusText;
+    final Color statusDot;
+    final Color barColor;
+    final bool isDanger;
+
+    if (remainingPoints >= 80) {
+      statusText = 'Sangat Baik';
+      statusDot = AppColors.success;
+      barColor = AppColors.primary;
+      isDanger = false;
+    } else if (remainingPoints >= 50) {
+      statusText = 'Perlu Perhatian';
+      statusDot = AppColors.warning;
+      barColor = AppColors.warning;
+      isDanger = false;
+    } else {
+      statusText = 'Panggilan Ortu';
+      statusDot = AppColors.danger;
+      barColor = AppColors.danger;
+      isDanger = true;
+    }
+
+    return Row(
+      children: [
+        Expanded(
+          child: Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: AppColors.surface,
+              borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+              border: Border.all(color: AppColors.border),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Sisa Poin Kedisiplinan',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w500,
+                    color: AppColors.textMuted,
                   ),
                 ),
-              )
-              .toList(growable: false),
-          onChanged: onChanged,
+                const SizedBox(height: 6),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.baseline,
+                  textBaseline: TextBaseline.alphabetic,
+                  children: [
+                    Text(
+                      '$remainingPoints',
+                      style: TextStyle(
+                        fontSize: 22,
+                        fontWeight: FontWeight.w700,
+                        color:
+                            isDanger ? AppColors.danger : AppColors.textPrimary,
+                      ),
+                    ),
+                    const Text(
+                      ' / 100',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: AppColors.textSubtle,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                StatusDot(
+                  color: statusDot,
+                  label: statusText,
+                  textStyle: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w500,
+                    color: AppColors.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(2),
+                  child: LinearProgressIndicator(
+                    value: remainingPoints / maxPoints,
+                    minHeight: 5,
+                    backgroundColor: AppColors.divider,
+                    valueColor: AlwaysStoppedAnimation<Color>(barColor),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: AppColors.surface,
+              borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+              border: Border.all(color: AppColors.border),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Total Poin Pelanggaran',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w500,
+                          color: AppColors.textMuted,
+                        ),
+                      ),
+                    ),
+                    Icon(
+                      Icons.shield_outlined,
+                      size: 16,
+                      color: AppColors.textSubtle,
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.baseline,
+                  textBaseline: TextBaseline.alphabetic,
+                  children: [
+                    Text(
+                      '$violationPoints',
+                      style: TextStyle(
+                        fontSize: 22,
+                        fontWeight: FontWeight.w700,
+                        color: violationPoints > 0
+                            ? AppColors.danger
+                            : AppColors.textPrimary,
+                      ),
+                    ),
+                    const Text(
+                      ' Poin',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: AppColors.textSubtle,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 19),
+                Text(
+                  '$recordCount catatan tersimpan',
+                  style: const TextStyle(
+                    fontSize: 11,
+                    color: AppColors.textSubtle,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _QuickReferenceRow extends StatelessWidget {
+  final VoidCallback onOpenAchievements;
+  final VoidCallback onOpenRules;
+
+  const _QuickReferenceRow({
+    required this.onOpenAchievements,
+    required this.onOpenRules,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        Expanded(
+          child: _QuickActionButton(
+            icon: Icons.emoji_events_outlined,
+            title: 'Daftar Prestasi',
+            subtitle: 'Poin pengurangan',
+            iconColor: AppColors.primary,
+            onTap: onOpenAchievements,
+          ),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: _QuickActionButton(
+            icon: Icons.gavel_outlined,
+            title: 'Aturan Poin',
+            subtitle: 'Tata tertib sekolah',
+            iconColor: AppColors.textSecondary,
+            onTap: onOpenRules,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _QuickActionButton extends StatelessWidget {
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final Color iconColor;
+  final VoidCallback onTap;
+
+  const _QuickActionButton({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.iconColor,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: AppColors.surface,
+      borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+            border: Border.all(color: AppColors.border),
+          ),
+          child: Row(
+            children: [
+              Icon(icon, color: iconColor, size: 20),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: AppColors.textPrimary,
+                      ),
+                    ),
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: AppColors.textMuted,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const Icon(
+                Icons.chevron_right,
+                size: 18,
+                color: AppColors.textSubtle,
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -889,119 +1259,68 @@ class _DatePickerCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(12),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: Colors.grey[300]!),
-        ),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Expanded(
-              child: Row(
-                children: [
-                  const Icon(
-                    Icons.calendar_today_outlined,
-                    color: Colors.blue,
-                    size: 20,
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Text(
-                          'Tanggal Laporan',
-                          style: TextStyle(color: Colors.grey, fontSize: 12),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          formattedDate,
-                          style: const TextStyle(
-                            fontWeight: FontWeight.bold,
-                            fontSize: 16,
-                          ),
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const Icon(
-              Icons.arrow_drop_down_circle_outlined,
-              color: Colors.grey,
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _AttendanceBadge extends StatelessWidget {
-  final String status;
-
-  const _AttendanceBadge({required this.status});
-
-  @override
-  Widget build(BuildContext context) {
-    final normalized = status.toUpperCase();
-    final Color bgColor;
-    final Color textColor;
-    final IconData icon;
-
-    switch (normalized) {
-      case 'HADIR':
-        bgColor = Colors.green.shade800.withAlpha(26);
-        textColor = Colors.green[800]!;
-        icon = Icons.check_circle_outline;
-      case 'SAKIT':
-        bgColor = Colors.orange.shade800.withAlpha(26);
-        textColor = Colors.orange[800]!;
-        icon = Icons.sick_outlined;
-      case 'IZIN':
-        bgColor = Colors.blue.shade800.withAlpha(26);
-        textColor = Colors.blue[800]!;
-        icon = Icons.info_outline;
-      case 'ISTIRAHAT':
-        bgColor = Colors.grey.shade600.withAlpha(26);
-        textColor = Colors.grey[700]!;
-        icon = Icons.free_breakfast_outlined;
-      case 'ALFA':
-      case 'BELUM ADA DATA':
-      default:
-        bgColor = Colors.red.shade800.withAlpha(26);
-        textColor = Colors.red[800]!;
-        icon = Icons.cancel_outlined;
-    }
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-      decoration: BoxDecoration(
-        color: bgColor,
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, color: textColor, size: 18),
-          const SizedBox(width: 6),
-          Text(
-            normalized,
-            style: TextStyle(
-              color: textColor,
-              fontWeight: FontWeight.bold,
-              fontSize: 12,
-            ),
+    return Material(
+      color: AppColors.surface,
+      borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+            border: Border.all(color: AppColors.border),
           ),
-        ],
+          child: Row(
+            children: [
+              const Icon(
+                Icons.calendar_today_outlined,
+                color: AppColors.textMuted,
+                size: 18,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Tanggal Presensi',
+                      style: TextStyle(
+                        color: AppColors.textMuted,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      formattedDate,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontSize: 14,
+                        color: AppColors.textPrimary,
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ),
+              ),
+              const Text(
+                'Ubah',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.primary,
+                ),
+              ),
+              const SizedBox(width: 2),
+              const Icon(
+                Icons.keyboard_arrow_down,
+                color: AppColors.primary,
+                size: 18,
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -1012,29 +1331,97 @@ class _ScheduleTile extends StatelessWidget {
 
   const _ScheduleTile({required this.item});
 
+  Color _statusDotColor(String status) {
+    switch (status.toUpperCase()) {
+      case 'HADIR':
+        return AppColors.success;
+      case 'ALPA':
+      case 'ALFA':
+        return AppColors.danger;
+      case 'SAKIT':
+        return AppColors.warning;
+      case 'IZIN':
+        return AppColors.info;
+      default:
+        return AppColors.textSubtle;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Card(
-      elevation: 0,
-      color: Colors.white,
-      margin: const EdgeInsets.only(bottom: 10),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
-        side: BorderSide(color: Colors.grey[200]!),
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+        border: Border.all(color: AppColors.border),
       ),
-      child: ListTile(
-        leading: _AttendanceBadge(status: item.status),
-        title: Text(
-          item.subject,
-          style: const TextStyle(fontWeight: FontWeight.bold),
-        ),
-        subtitle: Text(
-          item.timeRange,
-          style: TextStyle(
-            color: Colors.grey[600],
-            fontWeight: FontWeight.w500,
+      child: Row(
+        children: [
+          Container(
+            width: 40,
+            height: 40,
+            decoration: BoxDecoration(
+              color: AppColors.surfaceMuted,
+              borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+              border: Border.all(color: AppColors.border),
+            ),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                const Text(
+                  'JAM',
+                  style: TextStyle(
+                    fontSize: 8,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.textMuted,
+                  ),
+                ),
+                Text(
+                  '${item.period}',
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.textPrimary,
+                    height: 1.1,
+                  ),
+                ),
+              ],
+            ),
           ),
-        ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  item.subject,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w600,
+                    fontSize: 14,
+                    color: AppColors.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  item.timeRange,
+                  style: const TextStyle(
+                    color: AppColors.textMuted,
+                    fontSize: 12,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          StatusDot(
+            color: _statusDotColor(item.status),
+            label: item.status,
+          ),
+        ],
       ),
     );
   }
@@ -1047,63 +1434,79 @@ class _ViolationTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Card(
-      elevation: 0,
-      color: Colors.white,
+    return Container(
       margin: const EdgeInsets.only(bottom: 8),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
-        side: BorderSide(color: Colors.grey[200]!),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+        border: Border.all(color: AppColors.border),
       ),
-      child: ListTile(
-        leading: CircleAvatar(
-          backgroundColor: Colors.red.shade800.withAlpha(26),
-          child: Text(
-            '+${item.points}',
-            style: const TextStyle(
-              color: Colors.red,
-              fontWeight: FontWeight.bold,
-              fontSize: 14,
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  item.name,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w600,
+                    fontSize: 14,
+                    color: AppColors.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  item.formattedTime,
+                  style: const TextStyle(
+                    color: AppColors.textMuted,
+                    fontSize: 12,
+                  ),
+                ),
+              ],
             ),
           ),
-        ),
-        title: Text(item.name),
-        subtitle: Text(item.formattedTime),
+          const SizedBox(width: 12),
+          PointBadge(
+            points: item.points,
+            forceAchievement: item.isAchievement,
+          ),
+        ],
       ),
     );
   }
 }
 
-class _InfoCard extends StatelessWidget {
+class _EmptyStateCard extends StatelessWidget {
   final IconData icon;
   final String text;
-  final Color bgColor;
-  final Color textColor;
 
-  const _InfoCard({
+  const _EmptyStateCard({
     required this.icon,
     required this.text,
-    required this.bgColor,
-    required this.textColor,
   });
 
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 18),
       decoration: BoxDecoration(
-        color: bgColor,
-        borderRadius: BorderRadius.circular(12),
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+        border: Border.all(color: AppColors.border),
       ),
       child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          Icon(icon, color: textColor, size: 20),
+          Icon(icon, color: AppColors.textSubtle, size: 20),
           const SizedBox(width: 12),
           Expanded(
             child: Text(
               text,
-              style: TextStyle(color: textColor, fontWeight: FontWeight.w500),
+              style: const TextStyle(
+                color: AppColors.textMuted,
+                fontSize: 13,
+              ),
             ),
           ),
         ],

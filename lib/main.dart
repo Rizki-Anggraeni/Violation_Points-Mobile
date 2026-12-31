@@ -11,6 +11,7 @@ import 'package:intl/date_symbol_data_local.dart';
 import 'package:mobile_ortu/pages/login_page.dart';
 import 'package:mobile_ortu/pages/parent_dashboard_page.dart';
 import 'package:mobile_ortu/services/api_service.dart';
+import 'package:mobile_ortu/theme/app_theme.dart';
 import 'package:provider/provider.dart';
 
 /// Definisikan channel notifikasi untuk Android.
@@ -298,13 +299,7 @@ class _MyAppState extends State<MyApp> {
       title: 'Sistem Poin Pelanggaran',
       navigatorKey: navigatorKey,
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        primaryColor: const Color(0xFF0F172A), // Slate 900
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF10B981), // Emerald 500
-        ),
-        useMaterial3: true,
-      ),
+      theme: AppTheme.lightTheme,
       home: Selector<AuthNotifier, bool>(
         selector: (_, auth) => auth.token != null,
         builder: (context, isLoggedIn, _) {
